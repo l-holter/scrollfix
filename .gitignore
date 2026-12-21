@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# Build output (install.sh builds straight into ~/Applications)
+*.app
+*.icns
+*.iconset/
+build/
+/scrollfix
+
+# Logs
+*.log
