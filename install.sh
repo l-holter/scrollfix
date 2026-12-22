@@ -7,6 +7,9 @@ APP="$HOME/Applications/ScrollFix.app"
 PLIST="$HOME/Library/LaunchAgents/local.scrollfix.plist"
 
 launchctl bootout "gui/$(id -u)/local.scrollfix" 2>/dev/null || true
+# A copy macOS relaunched itself ("Quit & Reopen") isn't launchd's; stop that one too,
+# or the new build sees it running and exits.
+pkill -x scrollfix 2>/dev/null || true
 rm -rf "$HOME/Library/Application Support/scrollfix"   # old, bundle-less location
 
 # macOS only lets apps with a bundle identifier get the permission it needs.
@@ -53,12 +56,9 @@ cat > "$PLIST" <<EOF
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>10</integer>
-  <key>StandardOutPath</key><string>/tmp/scrollfix.log</string>
-  <key>StandardErrorPath</key><string>/tmp/scrollfix.log</string>
 </dict>
 </plist>
 EOF
 
-: > /tmp/scrollfix.log
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
 echo "Installed $APP"

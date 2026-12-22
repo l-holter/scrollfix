@@ -99,9 +99,12 @@ launchctl kickstart -k gui/$(id -u)/local.scrollfix
 | `scrollAccel` | `2.0` | Extra speed for fast, repeated wheel notches (`1` = none) |
 | `scrollGlide` | `0.14` | Share of the remaining glide scrolled each frame (higher = shorter glide) |
 | `scrollUseDelta` | `false` | Scale by macOS's own (very steep) wheel acceleration |
-| `swipeEndDelay` | `0.12` | Seconds without thumb-wheel movement before a swipe ends |
+| `swipeEndDelay` | `0.05` | Seconds without thumb-wheel movement before a swipe ends |
+| `swipeScale` | `1.0` | Multiplier on the thumb wheel's swipe distance |
+| `swipeAccelScale` | `0.01` | How far a thumb-wheel swipe moves paging views like Calendar's week view |
+| `swipeMomentum` | `false` | Coast after a thumb-wheel swipe, like lifting your fingers off a trackpad |
+| `swipeFriction` | `0.95` | How quickly that coast slows down (higher = longer coast) |
 | `actionGap` | `0.4` | Minimum seconds between thumb-button actions, so desktop switches aren't dropped mid-animation |
-| `scrollLogCount` | `400` | Log raw wheel amounts and timings for this many events after start |
 
 </details>
 
@@ -112,6 +115,9 @@ All of the code is in [`main.swift`](main.swift).
 - **Scrolling:** a Core Graphics event tap sees every scroll event. Trackpads send
   *continuous* events and mouse wheels send *discrete* ones, so only the mouse is touched.
   Smooth scrolling swallows each notch and plays it back as small pixel scrolls at 120 Hz.
+- **Thumb wheel:** each burst of sideways scrolling is sent the way a trackpad sends a
+  two-finger swipe: a gesture that begins, moves and ends, including the accelerated and raw
+  deltas that paging views such as Calendar's week view move by.
 - **Thumb button and keyboard:** Logitech devices only report the gesture button, or switch
   the top row, when software asks them to over Logitech's **HID++ 2.0** protocol. ScrollFix
   sends those few requests itself through IOKit, and sends them again whenever a device
@@ -122,10 +128,9 @@ All of the code is in [`main.swift`](main.swift).
 
 ## Privacy
 
-ScrollFix makes no network connections and stores nothing except its own settings. A Bluetooth
-keyboard delivers keystrokes on the same channel as HID++ replies; ScrollFix discards those on
-arrival and never stores or logs them. The log at `/tmp/scrollfix.log` contains only connection
-events, gesture distances and, for tuning, raw scroll amounts.
+ScrollFix makes no network connections, keeps no logs and stores nothing except its own
+settings. A Bluetooth keyboard delivers keystrokes on the same channel as HID++ replies;
+ScrollFix discards those on arrival without looking at them.
 
 ## Uninstall
 

@@ -16,17 +16,6 @@ import AppKit
 import ApplicationServices
 import IOKit.hid
 
-// Log straight to a file, so it works however the app was started.
-nonisolated(unsafe) let logFile: FileHandle? = {
-    let path = "/tmp/scrollfix.log"
-    if !FileManager.default.fileExists(atPath: path) { FileManager.default.createFile(atPath: path, contents: nil) }
-    let h = FileHandle(forWritingAtPath: path); h?.seekToEndOfFile(); return h
-}()
-func log(_ s: String) {
-    let t = Date().formatted(date: .omitted, time: .standard)
-    logFile?.write("\(t) [\(getpid())] \(s)\n".data(using: .utf8)!)
-}
-
 // MARK: - Settings
 
 enum Action: String, CaseIterable {
@@ -76,12 +65,15 @@ defaults.register(defaults: [
     "smoothScrolling": true,
     "scrollSpeed": 60,        // pixels per wheel step
     "sidewaysAsSwipe": true,  // thumb wheel scrolls like a trackpad swipe (for paging views)
-    "swipeEndDelay": 0.12,    // seconds without thumb-wheel ticks before the swipe ends
+    "swipeEndDelay": 0.05,    // seconds without thumb-wheel ticks before the swipe ends
+    "swipeScale": 1.0,        // multiplier on thumb-wheel distance
+    "swipeMomentum": false,   // coast after a swipe, like lifting fingers off a trackpad
+    "swipeFriction": 0.95,    // coast slowdown per frame (higher = longer coast)
+    "swipeAccelScale": 0.01,  // trackpad "accelerated delta" units per pixel (Calendar pages by these)
     // Fine-tuning, no menu (change with `defaults write local.scrollfix <key> <value>`):
     "scrollAccel": 2.0,       // extra speed for quick successive steps, 1 = none
     "scrollGlide": 0.14,      // share of the remaining distance scrolled per frame (higher = shorter glide)
     "scrollUseDelta": false,  // scale by macOS's step size (its own, very steep acceleration)
-    "scrollLogCount": 400,    // log raw wheel values for this many events after start
 ])
 
 let scrollSpeeds: [(String, Int)] = [("Slow", 40), ("Medium", 60), ("Fast", 90), ("Very Fast", 130)]
@@ -122,7 +114,6 @@ func send(_ action: Action) {
     case .showDesktop: key = 103; withControl = false  // F11
     case .nothing: return
     }
-    log("action: \(action.title)")
     let src = CGEventSource(stateID: .privateState)
     let arrowFlags: CGEventFlags = [.maskSecondaryFn, .maskNumericPad]  // what real arrow keys carry
     var events: [(CGKeyCode, Bool, CGEventFlags)] = []
@@ -220,31 +211,51 @@ nonisolated(unsafe) let smoother = SmoothScroller()
 // MARK: - Thumb wheel as a trackpad swipe
 //
 // Paging views (Calendar's week view, browser sidebars with spaces) only react to
-// trackpad-style scrolls: a gesture that begins, changes and ends. A wheel sends loose
+// trackpad-style scrolls, and decide where to settle from how the swipe ends.
+// A trackpad sends: a gesture that begins, changes and ends (fingers on the pad), then
+// "momentum" scrolls that coast and slow down (fingers lifted). A wheel sends loose
 // ticks, which those views ignore or misread. So a burst of thumb-wheel ticks is sent
-// as one such gesture: each tick becomes a "changed" step with the same distance
-// macOS would have scrolled, and the gesture ends after a short pause.
-// As apps expect from a trackpad, each scroll step is preceded by a matching
-// gesture event (type 29, scroll subtype), set through raw field numbers.
+// as one such gesture: each tick becomes a "changed" step, the gesture ends right after
+// the ticks stop, and a coast follows at the speed the wheel was turning.
+// As apps expect from a trackpad, each finger-phase step is preceded by a matching
+// gesture event (type 29, scroll subtype), set through raw field numbers. Field values
+// copy a recorded real trackpad swipe.
+// Tunable without a rebuild: swipeEndDelay, swipeScale, swipeAccelScale, swipeMomentum,
+// swipeFriction.
 
 final class SwipeScroller {
-    enum Phase: Int64 { case began = 1, changed = 2, ended = 4 }
-    var active = false
-    var total = 0
+    enum Phase: Int64 { case began = 1, changed = 2, ended = 4, mayBegin = 128 }
+    enum Momentum: Int64 { case none = 0, begin = 1, carry = 2, end = 3 }
+    var active = false          // fingers "on the pad"
+    var coasting = false        // momentum running
+    var carry = 0.0             // sub-pixel leftovers
+    var velocity = 0.0          // px/s, smoothed
+    var lastTick = 0.0
+    var coastVelocity = 0.0
     var endTimer: Timer?
+    var coastTimer: Timer?
     var flags: CGEventFlags = []
     let source = CGEventSource(stateID: .hidSystemState)
 
     func field(_ raw: UInt32) -> CGEventField { CGEventField(rawValue: raw)! }
 
-    func add(dx: Int32, flags: CGEventFlags) {
+    func add(dx raw: Int32, flags: CGEventFlags) {
         self.flags = flags
-        if !active { total = 0 }
-        total += Int(dx)
+        let now = ProcessInfo.processInfo.systemUptime
+        if coasting { stopCoast() }  // touching the pad stops the coast
+        let dx = Double(raw) * max(0.1, defaults.double(forKey: "swipeScale"))
+        if !active {
+            velocity = 0
+            post(.mayBegin, dx: 0)  // fingers touch down
+        } else {
+            let instant = dx / max(0.008, now - lastTick)
+            velocity = velocity == 0 ? instant : velocity * 0.4 + instant * 0.6
+        }
+        lastTick = now
         post(active ? .changed : .began, dx: dx)
         active = true
         endTimer?.invalidate()
-        let t = Timer(timeInterval: max(0.03, defaults.double(forKey: "swipeEndDelay")),
+        let t = Timer(timeInterval: max(0.02, defaults.double(forKey: "swipeEndDelay")),
                       repeats: false) { [weak self] _ in self?.end() }
         RunLoop.main.add(t, forMode: .common)
         endTimer = t
@@ -255,31 +266,95 @@ final class SwipeScroller {
         guard active else { return }
         active = false
         post(.ended, dx: 0)
-        log("swipe: \(total) px sideways")
+        let v = max(-8000, min(8000, velocity))
+        guard defaults.bool(forKey: "swipeMomentum"), abs(v) > 100 else { return }
+        coasting = true
+        coastVelocity = v
+        momentum(.begin, dx: v / 120)
+        let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.coast() }
+        RunLoop.main.add(t, forMode: .common)
+        coastTimer = t
     }
 
-    func post(_ phase: Phase, dx: Int32) {
+    func coast() {
+        let friction = min(0.995, max(0.5, defaults.double(forKey: "swipeFriction")))
+        coastVelocity *= friction
+        let step = coastVelocity / 120
+        if abs(step) < 0.5 { stopCoast(); return }
+        momentum(.carry, dx: step)
+    }
+
+    func stopCoast() {
+        coastTimer?.invalidate(); coastTimer = nil
+        guard coasting else { return }
+        coasting = false
+        momentum(.end, dx: 0)
+    }
+
+    /// Whole pixels to send now; the fraction is kept for the next event.
+    func pixels(_ dx: Double) -> Int32 {
+        carry += dx
+        let i = carry.rounded(.towardZero)
+        carry -= i
+        return Int32(i)
+    }
+
+    /// Natural scrolling on: what apps see is the reverse of how the finger (or wheel) moved.
+    var natural: Bool { defaults.object(forKey: "com.apple.swipescrolldirection") as? Bool ?? true }
+
+    func post(_ phase: Phase, dx: Double) {
         let location = CGEvent(source: nil)?.location ?? .zero
+        let px = pixels(dx)
         if let g = CGEvent(source: source) {
             g.setIntegerValueField(field(55), value: 29)   // event type: gesture
             g.setIntegerValueField(field(110), value: 6)   // gesture subtype: scroll
             g.setIntegerValueField(field(132), value: phase.rawValue)
             g.setIntegerValueField(field(134), value: phase.rawValue)
+            g.setIntegerValueField(field(135), value: 1)
+            // The gesture's own copy of the distance, as a trackpad fills it in.
+            let negZero = Int64(Float(-0.0).bitPattern)
+            if px != 0 {
+                let bits = Int64(Float(px).bitPattern)
+                for f: UInt32 in [113, 114, 118] { g.setDoubleValueField(field(f), value: Double(px)) }
+                g.setIntegerValueField(field(116), value: Int64(px))
+                for f: UInt32 in [115, 117, 164] { g.setIntegerValueField(field(f), value: bits) }
+            } else {
+                for f: UInt32 in [115, 117, 164] { g.setIntegerValueField(field(f), value: negZero) }
+            }
+            g.setIntegerValueField(field(165), value: negZero)
+            g.setIntegerValueField(field(123), value: negZero)
             g.location = location
             g.flags = flags
             g.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
             g.post(tap: .cgSessionEventTap)
         }
-        if let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                           wheel1: 0, wheel2: dx, wheel3: 0) {
-            e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-            e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase.rawValue)
-            e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
-            e.location = location
-            e.flags = flags
-            e.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
-            e.post(tap: .cgSessionEventTap)
-        }
+        scroll(dx: px, phase: phase.rawValue, momentum: 0, at: location)
+    }
+
+    func momentum(_ m: Momentum, dx: Double) {
+        scroll(dx: pixels(dx), phase: 0, momentum: m.rawValue,
+               at: CGEvent(source: nil)?.location ?? .zero)
+    }
+
+    func scroll(dx: Int32, phase: Int64, momentum: Int64, at location: CGPoint) {
+        guard let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                              wheel1: 0, wheel2: dx, wheel3: 0) else { return }
+        e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: momentum)
+        // Accelerated and raw deltas (kCGScrollWheelEventAcceleratedDeltaAxis2 = 175,
+        // kCGScrollWheelEventRawDeltaAxis2 = 177). Calendar's week view moves by these,
+        // not by the pixel delta. They're in the device's direction, before natural
+        // scrolling reverses it; field 137 says the pixel delta was reversed.
+        let device = Double(dx) * (natural ? -1 : 1)
+        let scale = defaults.double(forKey: "swipeAccelScale")
+        e.setDoubleValueField(field(175), value: device * scale)
+        e.setDoubleValueField(field(177), value: (device * scale * 43).rounded())
+        e.setIntegerValueField(field(137), value: natural ? 1 : 0)
+        e.location = location
+        e.flags = flags
+        e.setIntegerValueField(.eventSourceUserData, value: syntheticMarker)
+        e.post(tap: .cgSessionEventTap)
     }
 }
 
@@ -295,22 +370,6 @@ func notches(_ e: CGEvent, _ delta: CGEventField, _ fixed: CGEventField) -> Doub
     return d != 0 ? Double(d) : sign
 }
 
-// Diagnostics: raw wheel values (amounts and timing only) for tuning.
-nonisolated(unsafe) var wheelLogged = 0
-nonisolated(unsafe) var wheelLast = 0.0
-func logWheel(_ e: CGEvent) {
-    guard wheelLogged < defaults.integer(forKey: "scrollLogCount") else { return }
-    wheelLogged += 1
-    let now = ProcessInfo.processInfo.systemUptime
-    log(String(format: "wheel gap=%4.0fms d1=%lld fix1=%.3f pt1=%lld d2=%lld fix2=%.3f pt2=%lld",
-               min(9999, (now - wheelLast) * 1000),
-               e.getIntegerValueField(.scrollWheelEventDeltaAxis1), e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1),
-               e.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
-               e.getIntegerValueField(.scrollWheelEventDeltaAxis2), e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
-               e.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)))
-    wheelLast = now
-}
-
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     // macOS switches the tap off if it is ever slow; switch it back on.
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -321,8 +380,6 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
           event.getIntegerValueField(.eventSourceUserData) != syntheticMarker,  // our own glide
           event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0  // trackpad: leave alone
     else { return Unmanaged.passUnretained(event) }
-
-    logWheel(event)
 
     // Thumb wheel (sideways only): send as a trackpad-style swipe.
     if defaults.bool(forKey: "sidewaysAsSwipe"),
@@ -389,7 +446,6 @@ nonisolated(unsafe) var channels: [HIDPPChannel] = []
 nonisolated(unsafe) var mice: [Mouse] = []
 nonisolated(unsafe) var keyboards: [Keyboard] = []
 
-func hex(_ b: [UInt8]) -> String { b.prefix(10).map { String(format: "%02x", $0) }.joined(separator: " ") }
 
 final class HIDPPChannel {
     let device: IOHIDDevice
@@ -422,16 +478,14 @@ final class HIDPPChannel {
 
     private func transmit(_ sw: UInt8) {
         guard var p = pending[sw] else { return }
-        guard p.tries < 4 else { pending[sw] = nil; log("\(name): no answer"); p.done(nil); return }
+        guard p.tries < 4 else { pending[sw] = nil; p.done(nil); return }
         p.tries += 1
         pending[sw] = p
-        log("\(name) tx " + hex(p.body))
-        let res = p.body.withUnsafeBufferPointer { buf -> IOReturn in
+        _ = p.body.withUnsafeBufferPointer { buf -> IOReturn in
             guard let v = IOHIDValueCreateWithBytes(kCFAllocatorDefault, output, 0, buf.baseAddress!, buf.count)
             else { return kIOReturnError }
             return IOHIDDeviceSetValue(device, output, v)
         }
-        if res != kIOReturnSuccess { log("\(name): send failed \(String(UInt32(bitPattern: res), radix: 16))") }
         // Resend if no answer within a second (e.g. the device is still waking up).
         Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in self?.transmit(sw) }
     }
@@ -440,12 +494,10 @@ final class HIDPPChannel {
         guard r.count >= 5 else { return }
         if r[2] == 0xFF || r[2] == 0x8F {  // error (2.0 / 1.0): [id, dev, FF|8F, feature, fn|sw, code]
             let sw = r[4] & 0x0F
-            log("\(name) error " + hex(r))
             if let p = pending.removeValue(forKey: sw) { p.done(nil) }
             return
         }
         if isReceiver, r[2] == 0x41 {  // a device on the receiver connected or woke up
-            log("\(name): device \(r[1]) (re)connected")
             let index = r[1]
             Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
                 guard let self else { return }
@@ -456,7 +508,6 @@ final class HIDPPChannel {
         let sw = r[3] & 0x0F
         if sw == 0 { onNotification[r[1]]?(r); return }
         guard r[0] == 0x11, let p = pending.removeValue(forKey: sw) else { return }
-        log("\(name) rx " + hex(r))
         p.done(Array(r[4...]))
     }
 
@@ -480,7 +531,6 @@ func probe(_ ch: HIDPPChannel, _ index: UInt8) {
         ch.request(index, fi, 2) { typeReply in
             let type = typeReply?[0] ?? 0xFF  // 0 keyboard, 2 numpad, 3 mouse, 4 trackpad, 5 trackball
             readName(ch, index, fi) { name in
-                log("slot \(index): \(name) (type \(type))")
                 if [3, 4, 5].contains(type) {
                     let m = Mouse(ch, index, name); mice.append(m); m.start()
                 } else if [0, 2].contains(type) {
@@ -533,7 +583,6 @@ final class Mouse {
             ch.request(index, fi, 3, [UInt8(gestureButtonCID >> 8), UInt8(gestureButtonCID & 0xFF), 0x33, 0, 0]) { [self] p in
                 guard p != nil else { mouseStatus = "\(name): no thumb button"; return }
                 mouseStatus = "\(name): thumb button ready"
-                log("\(name): thumb button ready")
                 ch.onNotification[index] = { [weak self] r in if r[2] == fi { self?.notification(r) } }
             }
         }
@@ -547,10 +596,8 @@ final class Mouse {
                 .contains { $0 + 1 < r.count && UInt16(r[$0]) << 8 | UInt16(r[$0 + 1]) == gestureButtonCID }
             if pressed && !held {
                 held = true; fired = false; dx = 0; dy = 0
-                log("gesture: press")
             } else if !pressed && held {
                 held = false
-                log("gesture: release (moved \(dx), \(dy))\(fired ? "" : " → click")")
                 if !fired { perform(action(for: .click)) }
             }
         } else if function == 1, held, !fired {  // movement while held
@@ -559,7 +606,6 @@ final class Mouse {
             if max(abs(dx), abs(dy)) >= defaults.integer(forKey: "gestureDistance") {
                 fired = true
                 let g: Gesture = abs(dx) > abs(dy) ? (dx < 0 ? .left : .right) : (dy < 0 ? .up : .down)
-                log("gesture: \(g.rawValue) (moved \(dx), \(dy))")
                 perform(action(for: g))
             }
         }
@@ -614,7 +660,6 @@ final class Keyboard {
         let media = defaults.bool(forKey: "topRowMediaKeys")
         ch.request(index, fi, 1, prefix + [media ? 1 : 0]) { [self] p in
             keyboardStatus = p == nil ? "\(name): couldn’t set top row" : "\(name): ready"
-            log("\(name): top row set to \(media ? "media keys" : "F1–F12"): \(p != nil)")
         }
     }
 }
@@ -638,7 +683,6 @@ func startLogitech() {
     needsInputMonitoring = true
     mouseStatus = "Thumb button needs Input Monitoring"
     keyboardStatus = "Keyboard needs Input Monitoring"
-    log("Waiting for Input Monitoring permission…")
     _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)  // asks once and adds ScrollFix to the list
     Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { t in
         guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else { return }
@@ -680,10 +724,7 @@ func openLogitech() {
 
         IOHIDDeviceScheduleWithRunLoop(device, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         let res = IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
-        guard res == kIOReturnSuccess else {
-            log("\(name): open failed \(String(UInt32(bitPattern: res), radix: 16))"); return
-        }
-        log("connected: \(name)\(isReceiver ? " (receiver)" : "")")
+        guard res == kIOReturnSuccess else { return }
         let ch = HIDPPChannel(device: device, name: name, output: output, isReceiver: isReceiver)
         channels.append(ch)
         IOHIDDeviceRegisterInputReportCallback(device, ch.buffer, 64, reportCallback,
@@ -704,13 +745,11 @@ func openLogitech() {
         keyboards.removeAll { $0.ch === ch }
         if mice.isEmpty { mouseStatus = "Mouse not connected" }
         if keyboards.isEmpty { keyboardStatus = "Keyboard not connected" }
-        log("disconnected: \(ch.name)")
     }, nil)
 
     IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
     let res = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
     if res != kIOReturnSuccess {
-        log("could not open HID devices: \(String(UInt32(bitPattern: res), radix: 16))")
         mouseStatus = "Can’t reach Logitech devices"
     }
 }
@@ -845,7 +884,6 @@ func openLogitech() {
     let me = ProcessInfo.processInfo.processIdentifier
     if NSRunningApplication.runningApplications(withBundleIdentifier: "local.scrollfix")
         .contains(where: { $0.processIdentifier != me }) {
-        log("another ScrollFix is already running; exiting")
         exit(0)
     }
     let app = NSApplication.shared
@@ -859,14 +897,12 @@ func openLogitech() {
 
     func tryStart() -> Bool {
         guard AXIsProcessTrusted() else { return false }
-        guard startScrollTap() else { log("could not create event tap"); return false }
+        guard startScrollTap() else { return false }
         startLogitech()
         menu.running = true
-        log("ScrollFix running")
         return true
     }
     if !tryStart() {
-        log("Waiting for permission (Privacy & Security → System & App Protection Override)…")
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { t in
             MainActor.assumeIsolated { if tryStart() { t.invalidate() } }
         }
